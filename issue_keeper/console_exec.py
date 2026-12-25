@@ -8,6 +8,8 @@ execution 终态 + 节点输出自行落账，映射函数在本模块（与 flo
 | 错误类型           | 判定源                    | 处置                                  |
 | 引擎/节点崩溃      | execution status=error    | resume-retry ×1（续原 execution）     |
 | retry 后仍 error   | 台账连续 engine_error     | 既有升级人工语义（封顶 2）            |
+| 模型/网络瞬态错误  | error 载荷含限流/5xx/连接失败 | 指数退避后重派（封顶 console_transient_retry_max）|
+| 节点重试耗尽       | error 载荷 error_type=node_error | 跳过自动重派直接升级（D6）        |
 | 记录未落（排队中） | GET 404 且记录年龄 < 宽限 | 视为 queued，不动作不重派（plaita#18）|
 | worker zombie      | last_update_time 年龄超阈 | cancel + 重派（engine_error 台账行）  |
 | 环境性             | verdict=retry-later       | 既有 retry-later 不消费语义           |
@@ -21,6 +23,7 @@ execution error 载荷拿不到——按全部可 retry 处理，节点级幂等
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -28,6 +31,60 @@ import urllib.request
 # v2 flow 末端 verdict 节点 id 约定（console 发布的 self-improve v2 flow 须
 # 把 verdict dict 赋进 $NODE.<verdict 节点>；发布契约见 flows/README.md）。
 VERDICT_NODE_IDS = ("verdict", "final_verdict")
+
+# ANSI 转义序列（CSI / OSC / 单字符序列）。引擎 err 里带 CLI 的彩色日志；
+# 截断又可能把序列切成半截，所以 strip_ansi 在序列之外再兜一次裸 ESC。
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+# 模型/网络侧的瞬态错误：限流（HTTP 429 / 各家「并发、频率、请求过多、已达上限」
+# 文案）、5xx、网络超时与连接失败。判据只认明确写法——裸的 `429` 可能是行号
+# （「源码第 429 行」）；泛化的「timeout」不收，agent 预算墙是终局而非瞬态。
+_TRANSIENT_RE = re.compile(
+    r"status\s*=\s*(429|5\d\d)\b|\b(429|5\d\d)\b.{0,3}(Too Many Requests|Internal Server Error"
+    r"|Bad Gateway|Service Unavailable|Gateway Timeout)|Too Many Requests|rate[_ -]?limit"
+    r"|限流|并发数过高|并发.{0,6}超限|调用频率过高|频率超限|请求过多|稍后重试|已达上限"
+    r"|overloaded|temporarily unavailable|ETIMEDOUT|ECONNRESET|ECONNREFUSED"
+    r"|(?:Read|Connect|Connection|API|Request|Pool|Gateway)Timeout(?:Error)?\b"
+    r"|(?:read|connect|connection|request) timed out|Connection (reset|refused)"
+    r"|Temporary failure in name resolution",
+    re.IGNORECASE)
+
+
+_CSI_PARTIAL_RE = re.compile(r"\x1b\[[0-9;?]*$")
+
+
+def strip_ansi(text) -> str:
+    t = _CSI_PARTIAL_RE.sub("", str(text or ""))
+    return _ANSI_RE.sub("", t).replace("\x1b", "")
+
+
+def squeeze_error(text, head: int = 320, tail: int = 520) -> str:
+    """错误文本摘要：先剥转义、压空白，再保头保尾。
+
+    结论（失败节点、重试次数、最内层异常）通常在消息末尾；只取头会把它们整段
+    切掉（issue-keeper#32：升级评论里贴出来的曾是一条「retrying」WARN 的中段，
+    看不出失败节点与重试次数）。
+    """
+    t = " ".join(strip_ansi(text).split())
+    if len(t) <= head + tail + 12:
+        return t
+    return f"{t[:head]} …（略 {len(t) - head - tail} 字）… {t[-tail:]}"
+
+
+def error_profile(err) -> dict:
+    """execution 的 error 载荷 → 节点重试是否已耗尽、是否模型/网络侧瞬态错误。
+
+    宿主（plaita）在节点级重试用尽后判 error，载荷除 message 外还带
+    `error_type=node_error` / `node_retries` / `failed_node`（issue-keeper#33）。
+    """
+    if not isinstance(err, dict):
+        err = {"message": str(err or "")}
+    exhausted = (str(err.get("error_type") or "") == "node_error"
+                 or bool(err.get("node_retries")))
+    text = " ".join(str(err.get(k) or "") for k in ("message", "error_type", "code"))
+    return {"node_retry_exhausted": exhausted,
+            "transient": _TRANSIENT_RE.search(strip_ansi(text)) is not None}
 
 
 class ConsoleExecError(RuntimeError):
@@ -151,7 +208,17 @@ def verdict_from_execution(detail: dict) -> dict:
     if status == "error":
         err = detail.get("error")
         msg = err.get("message") if isinstance(err, dict) else str(err or "")
-        return {"verdict": "engine_error", "why": str(msg or "execution error")[:500]}
+        why = squeeze_error(msg or "execution error")
+        if isinstance(err, dict):
+            # 失败节点 / 重试次数 / 错误类型与 message 平级，不在正文里——显式拼上，
+            # 升级评论才自解释（拼在摘要之后，不会被截）。
+            facts = {k: err[k] for k in ("failed_node", "node_retries", "error_type")
+                     if err.get(k) not in (None, "")}
+            if facts:
+                why += " " + " ".join(f"{k}={v}" for k, v in facts.items())
+        out = {"verdict": "engine_error", "why": why}
+        out.update({k: True for k, v in error_profile(err).items() if v})
+        return out
     if status == "cancelled":
         return {"verdict": "engine_error", "why": "execution cancelled（zombie 处置/人工）"}
     if status == "suspended":
@@ -179,9 +246,12 @@ def map_verdict(verdict: dict) -> dict:
         return {"status": "failed", "pushed": False, "merged": False,
                 "comment_posted": False, "stage": verdict.get("stage"),
                 "error": str(verdict.get("why") or verdict.get("gate") or "failed")[-500:]}
-    return {"status": "engine_error", "pushed": False, "merged": False,
-            "comment_posted": False,
-            "error": str(verdict.get("why") or "engine_error")[-500:]}
+    row = {"status": "engine_error", "pushed": False, "merged": False,
+           "comment_posted": False,
+           "error": squeeze_error(verdict.get("why") or "engine_error")}
+    # 节点重试耗尽 / 瞬态错误的判定随行进台账，reaper 据此分流（#33）
+    row.update({k: True for k in ("node_retry_exhausted", "transient") if verdict.get(k)})
+    return row
 
 
 def record_queued(crec: dict, grace_secs: float,

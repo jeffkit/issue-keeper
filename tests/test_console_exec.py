@@ -407,7 +407,10 @@ class TestDispatchConsole:
         assert rec["execution_id"] == "exec-123" and rec["retry_count"] == 0
         assert (art / "v2-goal.md").exists()
         dispatch = json.loads((art / "dispatch.json").read_text())
-        assert dispatch["worktree_dir"].endswith(".worktrees/issue-5")
+        # #32：写 flow 实际使用的 worktree（run_dir/worktree），不是旧本地管线布局
+        assert dispatch["run_dir"] == params["run_dir"]
+        assert dispatch["worktree_dir"] == params["run_dir"] + "/worktree"
+        assert not dispatch["worktree_dir"].endswith(".worktrees/issue-5")
         assert (art / K.PIPELINE_LOCK_NAME).read_text() == K.CONSOLE_LOCK_SENTINEL
         assert it.in_flight_since is not None
 

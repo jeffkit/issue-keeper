@@ -285,6 +285,10 @@ class Config:
     # error 执行 resume-retry 次数上限（G1：续原 execution 从断点步进，免整跑
     # 重做）。超限落 engine_error 台账行走既有重派/升级语义。
     console_retry_max: int = 1
+    # execution 因模型/网络侧瞬态错误（限流 429、5xx、连接失败）耗尽节点重试时，
+    # 自动重派的次数上限：按 retry-later 的指数档位退避（7min → 1h → 6h），超限
+    # 才升级人工。额度与其它用量共用时限流是常态，不该每次都惊动人（#32/#33 同批）。
+    console_transient_retry_max: int = 3
     # 「已派发未消费」宽限期（秒，plaita#18）：console POST 只把任务入队 Redis，
     # 执行记录由 worker **消费时**才首次落盘——派发到被消费之间
     # GET /api/executions/<id> 恒为 404。在此宽限期内把 404 判为**排队中**
@@ -769,6 +773,7 @@ def load_config(path: str | os.PathLike) -> Config:
         console_inflight_budget_secs=max(
             0, int(raw.get("console_inflight_budget_secs", 24300))),
         console_retry_max=max(0, int(raw.get("console_retry_max", 1))),
+        console_transient_retry_max=max(0, int(raw.get("console_transient_retry_max", 3))),
         # 2026-09-30 修复：此前 yaml 旋钮 pipeline_max_in_flight 无人读取，
         # 恒为 dataclass 默认 2（「调并发」实际不生效）。
         pipeline_max_in_flight=max(1, int(raw.get("pipeline_max_in_flight", 2))),
