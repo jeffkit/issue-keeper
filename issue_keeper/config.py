@@ -345,6 +345,13 @@ class Config:
     # 槽位释放时先被派发——治理「排末位的仓被前序仓的失败-重试循环长期饿死」
     # （2026-10-05 实证：recursive 批次被饿 8h）。空默认=纯扫描序，行为不变。
     pipeline_priority_repos: tuple[str, ...] = ()
+    # 按单插队：形如 ["owner/repo#123"]，名单内的单先于一切仓序/单号序占用下一个
+    # 空槽——平台级 P0/P1 缺陷插队用（立意 2026-10-09）。存小写规范形；空默认=
+    # 不插队，行为不变。此前该 yaml 键只有 keeper-shadow 的 facts 节点读过原始
+    # 字典，Config 未建模、排序处拿不到，旋钮形同虚设（同款「死旋钮」陷阱见下方
+    # max_in_flight / default_agent 注释；2026-12-25 金丝雀实证：钉了 tunely#22
+    # 仍按单号派出 #3）。
+    pipeline_priority_issues: tuple[str, ...] = ()
     # 按仓派发配额（S5，2026-10-07）：{仓库全名: 本仓在途 run 上限}，与全局
     # pipeline_max_in_flight 叠加生效——全局闸管总量，本闸管单仓。治理「长任务仓
     # （Rust 构建 30-60min+）长期占满全部槽位、轻仓队列零派发」（2026-10-07 实证：
@@ -722,6 +729,11 @@ def load_config(path: str | os.PathLike) -> Config:
     if not isinstance(priority_raw, (list, tuple)):
         raise ValueError("pipeline_priority_repos 需要是列表（仓库全名，如 [owner/repo]）")
     pipeline_priority_repos = tuple(str(x).strip() for x in priority_raw if str(x).strip())
+    prio_issue_raw = raw.get("pipeline_priority_issues") or []
+    if not isinstance(prio_issue_raw, (list, tuple)):
+        raise ValueError("pipeline_priority_issues 需要是列表（如 [owner/repo#123]）")
+    pipeline_priority_issues = tuple(
+        str(x).strip().lower() for x in prio_issue_raw if str(x).strip())
     limits_raw = raw.get("pipeline_repo_limits") or {}
     if not isinstance(limits_raw, dict):
         raise ValueError("pipeline_repo_limits 需要是映射（仓库全名 → 上限，如 {owner/repo: 2}）")
@@ -766,6 +778,7 @@ def load_config(path: str | os.PathLike) -> Config:
         pipeline_default_agent=(raw.get("pipeline_default_agent") or "").strip(),
         pipeline_default_reviewer=(raw.get("pipeline_default_reviewer") or "").strip(),
         pipeline_priority_repos=pipeline_priority_repos,
+        pipeline_priority_issues=pipeline_priority_issues,
         pipeline_repo_limits=pipeline_repo_limits,
         comment_max_in_flight=max(1, int(raw.get("comment_max_in_flight", 3))),
         # 2026-09-30 修复：与 max_in_flight 同款死旋钮——yaml 无人读取，恒为

@@ -259,10 +259,20 @@ def run(input):
             x.in_flight_since = it.in_flight_since
         save_state_item(cfg.state_path, slug, str(num), _mut)
 
-    # 派发次序对齐 keeper：priority_repos 优先，其次按仓/单号（槽位竞争的公平性）
+    # 派发次序对齐 keeper：按单插队（pipeline_priority_issues）优先，其次
+    # priority_repos，再次按仓/单号（槽位竞争的公平性）。
+    # 插队标记必须在这里按 Config 现算：rows 来自 gate（MAP 节点按固定键重建的
+    # 字典），不带 facts 里算的 prio_issue 字段——读 r.get("prio_issue") 恒为
+    # None，插队形同虚设（2026-12-25 金丝雀实证：钉了 tunely#22 仍派出 #3）。
     prio = set(cfg.pipeline_priority_repos or [])
+    prio_issues = {str(x).strip().lower()
+                   for x in (cfg.pipeline_priority_issues or []) if str(x).strip()}
+
+    def _is_prio_issue(r):
+        return ("%s#%s" % (r.get("repo"), r.get("num"))).lower() in prio_issues
+
     rows = sorted(input.get("rows") or [],
-                  key=lambda r: (0 if r.get("prio_issue") else 1,
+                  key=lambda r: (0 if _is_prio_issue(r) else 1,
                                  0 if r.get("repo") in prio else 1,
                                  r.get("repo") or "", int(r.get("num") or 0)))
     for r in rows:
