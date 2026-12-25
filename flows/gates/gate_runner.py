@@ -22,7 +22,8 @@ autofix（可选）：门失败时先跑该命令再重检一次，通过则记 
 通过）；autofix 自身失败则保留原失败并附 autofix 输出。只配机械可修的门。
 
 判定「本次改动」：未提交改动（diff HEAD + untracked）∪ 分支已提交（diff
-origin/<base>...HEAD）——门跑在未提交工作区上，路径条件必须两边都看。
+origin/<base>...HEAD；仓里没有 origin/<base> 时才退本地 <base>）——门跑在未提交
+工作区上，路径条件必须两边都看。
 
 输出：每门一行 PASS/FAIL/SKIP(未触及)/TIMEOUT，stdout/stderr 尾部留档；跑门之前
 先做**命令头预检**（PRECHECK，见 preflight）——命令头在本次执行环境解析不到
@@ -64,6 +65,26 @@ def _git(args: list[str], cwd: str) -> str:
         return ""
 
 
+def _has_ref(cwd: str, ref: str) -> bool:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref],
+                           cwd=cwd, capture_output=True, text=True, timeout=60)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def resolve_base(cwd: str, base: str) -> str:
+    """分支已提交改动的比较基线：远端基线在场用 origin/<base>，否则退本地 <base>。
+
+    以「origin/<base> 这个 ref 在不在」为准，不能以 diff 是否为空为准：首次跑门
+    时分支上还没有提交，diff 为空是常态。
+    """
+    if _has_ref(cwd, f"refs/remotes/origin/{base}"):
+        return f"origin/{base}"
+    return base
+
+
 def changed_files(cwd: str, base: str) -> set[str]:
     """本次 run 的全部改动文件：未提交（含 untracked）+ 分支上已提交 vs base。"""
     files: set[str] = set()
@@ -77,11 +98,11 @@ def changed_files(cwd: str, base: str) -> set[str]:
             path = path.split(" -> ")[-1]
         if path:
             files.add(path)
-    # 分支上已提交的改动：优先 origin/<base>（管线形态），无远端时退本地 <base>
-    # （测试/离线仓）——两点/三点 diff 均可，改动文件集合一致
-    committed = _git(["diff", "--name-only", f"origin/{base}...HEAD"], cwd)
-    if not committed:
-        committed = _git(["diff", "--name-only", f"{base}...HEAD"], cwd)
+    # 分支上已提交的改动：优先 origin/<base>（管线形态），远端基线不在场时才退本地
+    # <base>（测试/离线仓）——两点/三点 diff 均可，改动文件集合一致。退回条件见
+    # resolve_base：拿「diff 为空」当条件会把镜像克隆里落后的本地 <base> 上游改动
+    # 算成本次改动（#31）。
+    committed = _git(["diff", "--name-only", f"{resolve_base(cwd, base)}...HEAD"], cwd)
     for line in committed.splitlines():
         if line.strip():
             files.add(line.strip())
@@ -317,7 +338,7 @@ def main() -> int:
         return 1
 
     changed = changed_files(cwd, base)
-    print(f"gates={len(gates)} base=origin/{base} changed_files={len(changed)}")
+    print(f"gates={len(gates)} base={resolve_base(cwd, base)} changed_files={len(changed)}")
     missing = preflight(gates, changed, cwd)
     if missing:
         print("PRECHECK FAIL: 门命令的执行头在本执行环境不可解析"
