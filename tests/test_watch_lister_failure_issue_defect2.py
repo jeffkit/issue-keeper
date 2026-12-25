@@ -38,6 +38,15 @@ FLOWS = HERE.parent / "flows"
 SANDBOX_JSON = FLOWS / "sandbox-watch.flow.json"
 INFLIGHT_JSON = FLOWS / "inflight-watch.flow.json"
 
+# 产物新鲜度覆盖 build_flows 登记的**全部** flow。此前只参数化 sandbox-watch /
+# inflight-watch 两个：disk-hygiene / issue-pipeline / inflight-watch 三个产物各自
+# 带着从未进入运行产物的修复静默落后了一个多季度（2026-12-25 管线重启时发现），
+# 期间全量测试一直绿。
+sys.path.insert(0, str(FLOWS))
+from build_flows import FLOWS as _FLOW_TABLE  # noqa: E402
+
+ALL_FLOW_NAMES = sorted(_FLOW_TABLE)
+
 
 def _node(flow_json: pathlib.Path, node_id: str):
     """从**编译产物**里取 code 节点并 exec —— 与 plaita 运行期执行的字节一致。
@@ -451,7 +460,7 @@ class TestPickPyCopiesInSync:
 class TestCompiledArtifactsFresh:
     """编译产物必须与源码同源（改 .py 忘了 build → 这里红）。"""
 
-    @pytest.mark.parametrize("name", ["sandbox-watch", "inflight-watch"])
+    @pytest.mark.parametrize("name", ALL_FLOW_NAMES)
     def test_build_check_byte_identical(self, name):
         env = {"PYTHONPATH": "%s:%s" % (
             pathlib.Path.home() / "projects/infra4agent/plaita",
