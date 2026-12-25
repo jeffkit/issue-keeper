@@ -1622,7 +1622,8 @@ def _sanitize_public_comment(text: str) -> str:
     ——对公开仓的外部读者是噪音加泄露。剥 ANSI、HOME 打码为 ~、压空白。"""
     if not text:
         return ""
-    t = _ANSI_ESC_RE.sub("", text)
+    t = _ANSI_ESC_RE.sub("", re.sub(r"\x1b\[[0-9;?]*$", "", text))
+    t = t.replace("\x1b", "")  # 截断切半的序列只剩裸 ESC
     home = str(Path.home())
     if home and home != "/":
         t = t.replace(home, "~")
@@ -2168,11 +2169,15 @@ def _dispatch_console_execution(config, binding, res, it, label: str,
     }
     (artifact_dir / CONSOLE_EXEC_RECORD).write_text(
         json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    # #32：worktree_dir 写 flow 实际使用的位置（v2 flow 的 pre 节点建在
+    # run_dir/worktree），而不是旧本地管线的 .worktrees/issue-N——后者 v2 flow
+    # 从不创建，收尾回评因此把真实 worktree 报成「不存在」，wip 快照也拍在空路径上。
     (artifact_dir / "dispatch.json").write_text(json.dumps({
         "repo_full": binding.repo, "issue_number": res.number,
         "engine": "v2-console", "execution_id": execution_id, "flow_id": flow_id,
         "main_clone": binding.cwd,
-        "worktree_dir": f"{binding.cwd}/.worktrees/issue-{res.number}",
+        "run_dir": params["run_dir"],
+        "worktree_dir": f"{params['run_dir']}/worktree",
         "base_branch": pc.base_branch,
     }, ensure_ascii=False), encoding="utf-8")
     for lk in (artifact_dir / PIPELINE_LOCK_NAME, artifact_dir.parent / GLOBAL_LOCK_NAME):
@@ -2332,6 +2337,12 @@ def _reap_console_execution(config, binding, it, key, label: str,
             row = _ce.map_verdict(_ce.verdict_from_execution(detail))
     else:
         row = _ce.map_verdict(_ce.verdict_from_execution(detail))
+    # #32：把 flow 实际使用的 worktree 随行带回——共享收尾的 wip 快照与路径报告
+    # 以它为准（旧派发记录里的 worktree_dir 是 v2 flow 从不创建的 .worktrees/issue-N）。
+    run_id = str(crec.get("run_id") or "")
+    if run_id and binding.cwd:
+        row["worktree_dir"] = str(
+            Path(binding.cwd) / ".flowcast" / "runs" / run_id / "worktree")
 
     # 回评守卫：engine_error（既有台账/升级语义）与 retry-later（环境性 deferral，
     # console_exec.py 语义表——issue 状态未变、不消费，同 404 宽限族）都不出收尾
@@ -2668,6 +2679,7 @@ def _reap_pipelines(config, state, bindings) -> int:
             void_run = bool(getattr(it, "manual_reopen_at", None)
                             and it.manual_reopen_at > since)
 
+            transient = False
             console_rec = _console_exec_record(artifact_dir)
             if console_rec is not None:
                 # engine=v2-console 在途：轮询 execution，终态则落账后走共享收尾
@@ -2680,7 +2692,10 @@ def _reap_pipelines(config, state, bindings) -> int:
                 status = str(rec.get("status") or "engine_error")
                 posted = bool(rec.get("comment_posted"))
                 err = str(rec.get("error") or "")
-                node_exhausted = False
+                # #33：console 路径同样读宿主终局标记——此前写死 False，节点重试
+                # 耗尽被当普通崩溃计连击、走旧文案；瞬态错误标记随台账行带回。
+                node_exhausted = bool(rec.get("node_retry_exhausted"))
+                transient = bool(rec.get("transient"))
                 holder = None          # console 无本地 pid
                 timed_out = False      # 超时语义由 zombie 判定承担
             else:
@@ -2796,9 +2811,30 @@ def _reap_pipelines(config, state, bindings) -> int:
                     # 已在节点级烧满重试/预算墙才判 engine_error——keeper 再自动重派
                     # 一轮（implement 1-2h）纯浪费，跳过连击计数直接走下方升级。
                     # 普通崩溃（无标记）才吃自动重试额度。
-                    if node_exhausted:
+                    if transient:
+                        # 模型/网络侧瞬态错误（限流 429、5xx、连接失败）：与代码无关，
+                        # 等限额窗口过去再跑即可——不升级、不发评论，按 #6 档位退避后
+                        # 重派（7min → 1h → 6h 封顶），连击到上限才升级人工。额度与
+                        # 其它用量共用时 429 是常态（2026-12-25 tunely#22 金丝雀实证）。
+                        n_tr = int(getattr(it, "retry_later_streak", 0) or 0) + 1
+                        if n_tr <= config.console_transient_retry_max:
+                            delay = _arm_auto_redispatch(it, config, now, lock=lock,
+                                                         backoff=True)
+                            finalized += 1
+                            log.warning("[%s] engine_error 瞬态错误（限流/网络），第 %d 次，"
+                                        "退避 %.0fs 后重派：%s", label, n_tr, delay, err[:80])
+                            continue
+                        log.warning("[%s] engine_error 瞬态错误已自动重派 %d 次仍未成功，"
+                                    "升级人工：%s", label, config.console_transient_retry_max,
+                                    err[:80])
+                        _gh_add_label(kind, binding.repo, number,
+                                      config.pipeline_needs_human_label)
+                    elif node_exhausted:
                         log.warning("[%s] node_retry_exhausted（宿主已耗尽节点重试），"
                                     "跳过自动重派直接升级：%s", label, err[:80])
+                        # 升级动作与连击分支对齐：needs-human 标签 + 收尾段的兜底回评
+                        _gh_add_label(kind, binding.repo, number,
+                                      config.pipeline_needs_human_label)
                     else:
                         # 台账终态行（bridge _finish / reaper 代记）在计数**之前**已落，
                         # 尾部连续数已含本次——不能再 +1，否则首败即 2 直接升级、
@@ -2839,8 +2875,16 @@ def _reap_pipelines(config, state, bindings) -> int:
             if status == "engine_error" and not key.startswith("pr:"):
                 # 引擎异常终止：worktree 可能留着无 journal 的半成品（#33/#51 实证），
                 # 就地快照成 wip 提交防丢，兜底回评里告知位置。
-                worktree_dir = (Path(binding.cwd) / ".worktrees" / f"issue-{number}"
-                                if binding.cwd else None)
+                # #32：优先用 flow 实际使用的 worktree（console 收尾行随行的
+                # run_dir/worktree），其次旧本地管线的布局——v2 flow 从不创建
+                # .worktrees/issue-N，按旧布局找会把真实 worktree 报成「不存在」。
+                wt_hint = str(rec.get("worktree_dir") or "").strip()
+                if wt_hint:
+                    worktree_dir = Path(wt_hint)
+                elif binding.cwd:
+                    worktree_dir = Path(binding.cwd) / ".worktrees" / f"issue-{number}"
+                else:
+                    worktree_dir = None
                 if worktree_dir is not None:
                     wip_note = _snapshot_worktree_wip(worktree_dir, f"issue-{number}")
                 # #4：gate 名/命令/cwd 来自台账与 dispatch.json（容错缺失，不影响兜底回评）
@@ -2853,8 +2897,8 @@ def _reap_pipelines(config, state, bindings) -> int:
                 except (OSError, ValueError):
                     dispatch = {}
                 cmd = str(dispatch.get("test_command") or "").strip()
-                wt_path = (dispatch.get("worktree_dir") or
-                           (str(worktree_dir) if worktree_dir else ""))
+                wt_path = (str(worktree_dir) if worktree_dir is not None
+                           else str(dispatch.get("worktree_dir") or ""))
                 exists = "存在" if wt_path and Path(wt_path).is_dir() else "不存在"
                 # #4 评论区：管线分支上已有的提交也报位置——recursive#67 实证
                 # 「工作已提交甚至已推送、只有回评崩了」的情况，人工不该去 branch -r 里捞
@@ -2867,7 +2911,10 @@ def _reap_pipelines(config, state, bindings) -> int:
                 gate_ctx += f"cmd={cmd or '未知'}；worktree={wt_path or '未知'}（{exists}）"
             if not posted:
                 if status == "engine_error":
-                    if node_exhausted:
+                    if transient:
+                        reason = ("模型/网络侧瞬态错误（限流或连接失败），已自动重派 "
+                                  f"{config.console_transient_retry_max} 次仍未成功，升级人工")
+                    elif node_exhausted:
                         # 升级留痕：让人工一眼看出为何没自动重派（宿主已判终局）
                         reason = "宿主已耗尽节点内重试（node_retry_exhausted），keeper 不自动重派"
                     else:
