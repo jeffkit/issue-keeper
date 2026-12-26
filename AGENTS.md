@@ -88,7 +88,10 @@ python -m issue_keeper internal board <project>
 # L3 经验闭环：观测数据驱动的契约变更提案（generate/list/show/apply/reject）
 python -m issue_keeper proposals list
 
-pytest tests/
+# 测试：在装好运行依赖和测试依赖（pytest、plaita、plaita-nodes 等）的环境里跑；
+# 不要用系统 python 或用户目录里的裸 pytest——那套包的版本和线上不一致，测试结果不可信。
+# 部署 VM 上现成的环境：/home/ubuntu/.venvs/issuekeeper/bin/python -m pytest tests/ -q
+python -m pytest tests/ -q
 ```
 
 ## 当前状态
